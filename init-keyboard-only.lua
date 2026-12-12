@@ -81,6 +81,10 @@ end
 local keyTap          = nil
 local graceTimer      = nil
 local totalEventCount = 0
+local cmdSKeyHeld = false
+local pendingCmdSTimer = nil
+local CMD_S_CONFIRM_DELAY = 0.110
+local CMD_S_REPOST_MARKER = 0x485353
 _G.inSwitchingGracePeriod = false
 
 -- ----------------------------------------------------------
@@ -88,6 +92,54 @@ _G.inSwitchingGracePeriod = false
 -- ----------------------------------------------------------
 local log, startKeyTap, stopKeyTap, restartKeyTap
 local toggleSidebar, setGracePeriod, findSidebarButton
+
+local function cancelPendingCmdS()
+    if pendingCmdSTimer then
+        pendingCmdSTimer:stop()
+        pendingCmdSTimer = nil
+    end
+end
+
+local function hasExtraModifiers(flags)
+    return flags.ctrl or flags.alt or flags.shift or flags.fn
+end
+
+local function comboFlags(flags)
+    local live = eventtap.checkKeyboardModifiers()
+    local mods = { cmd = true }
+    for _, name in ipairs({"shift", "ctrl", "alt", "fn"}) do
+        if flags[name] or live[name] then mods[name] = true end
+    end
+    if hasExtraModifiers(mods) then return mods end
+end
+
+local function repostComboS(mods)
+    local frontApp = app.frontmostApplication()
+    if not frontApp or frontApp:name() ~= APP_NAME or not hasExtraModifiers(mods) then return end
+    for _, down in ipairs({true, false}) do
+        local e = eventtap.event.newKeyEvent({}, "s", down):setFlags(mods)
+        e:setProperty(eventtap.event.properties.eventSourceUserData, CMD_S_REPOST_MARKER)
+        e:post()
+    end
+end
+
+local function dispatchCmdSSidebar()
+
+    log("Cmd+S intercepted in Chrome, toggling sidebar")
+    timer.doAfter(0, function()
+        local ok, err = pcall(toggleSidebar, "toggle")
+        if not ok then log("Cmd+S shortcut error: " .. tostring(err)) end
+    end)
+end
+
+local function resolveCmdS(mods)
+    cancelPendingCmdS()
+    if mods then
+        repostComboS(mods)
+    else
+        dispatchCmdSSidebar()
+    end
+end
 
 -- ----------------------------------------------------------
 -- AX: Find sidebar button in Chrome's accessibility tree
@@ -199,28 +251,70 @@ end
 -- ----------------------------------------------------------
 startKeyTap = function()
     if keyTap and keyTap:isEnabled() then return end
+    cancelPendingCmdS()
 
     if keyTap then
         keyTap:stop()
         keyTap = nil
     end
 
-    keyTap = eventtap.new({eventtap.event.types.keyDown}, function(event)
-        totalEventCount = totalEventCount + 1
+    keyTap = eventtap.new({
+        eventtap.event.types.keyDown,
+        eventtap.event.types.keyUp,
+        eventtap.event.types.flagsChanged,
+    }, function(event)
+        local eventType = event:getType()
+        local keyCode = event:getKeyCode()
+        local sKeyCode = keycodes.map["s"]
 
+        if event:getProperty(eventtap.event.properties.eventSourceUserData) == CMD_S_REPOST_MARKER then
+            return false
+        end
+
+        local flags = event:getFlags()
+        if eventType == eventtap.event.types.flagsChanged then
+            if pendingCmdSTimer then
+                local mods = comboFlags(flags)
+                if mods then resolveCmdS(mods) end
+            end
+            return false
+        end
+
+        if eventType == eventtap.event.types.keyUp then
+            if keyCode ~= sKeyCode or not cmdSKeyHeld then return false end
+            cmdSKeyHeld = false
+            if pendingCmdSTimer then
+                local mods = comboFlags(flags)
+                if mods then resolveCmdS(mods) end
+            end
+            return true
+        end
+
+        totalEventCount = totalEventCount + 1
         local frontApp = app.frontmostApplication()
         if not frontApp or frontApp:name() ~= APP_NAME or _G.inSwitchingGracePeriod then
             return false
         end
 
-        local flags = event:getFlags()
-        local keyCode = event:getKeyCode()
+        local isAutoRepeat = event:getProperty(eventtap.event.properties.keyboardEventAutorepeat) == 1
+        if keyCode == sKeyCode and isAutoRepeat and cmdSKeyHeld then return true end
 
-        -- Cmd+S -> toggle sidebar
-        if flags.cmd and not flags.ctrl and not flags.alt and not flags.shift
-            and keyCode == keycodes.map["s"] then
-            log("Cmd+S intercepted, toggling sidebar")
-            toggleSidebar()
+        local isPlainCmd = flags.cmd and not hasExtraModifiers(flags)
+        if isPlainCmd and keyCode == sKeyCode then
+            if isAutoRepeat then return true end
+            if pendingCmdSTimer then resolveCmdS(nil) end
+            cmdSKeyHeld = true
+            local mods = comboFlags(flags)
+            if mods then
+                repostComboS(mods)
+            else
+                pendingCmdSTimer = timer.doAfter(CMD_S_CONFIRM_DELAY, function()
+                    pendingCmdSTimer = nil
+                    local currentApp = app.frontmostApplication()
+                    if not currentApp or currentApp:name() ~= APP_NAME then return end
+                    resolveCmdS(comboFlags({}))
+                end)
+            end
             return true
         end
 
@@ -234,6 +328,7 @@ startKeyTap = function()
 end
 
 stopKeyTap = function()
+    cancelPendingCmdS()
     if keyTap and keyTap:isEnabled() then
         keyTap:stop()
         log("KeyTap stopped")
