@@ -41,16 +41,30 @@ local DEBUG    = true
 -- Chrome localizes these, so include every locale you use. Chrome may append a
 -- keyboard shortcut, e.g. "Expand Tabs (⇧⌘L)"; matchesSidebarLabel accepts it.
 local SIDEBAR_LABELS = {
-    "expand tabs", "collapse tabs",             -- English
-    "展開分頁", "收合分頁",                       -- Traditional Chinese
-    "展开标签页", "收起标签页",                   -- Simplified Chinese
-    "タブを開く", "タブを閉じる",                 -- Japanese
-    "탭 펼치기", "탭 접기",                       -- Korean
-    "tabs maximieren", "tabs minimieren",       -- German
-    "mostrar pestañas", "ocultar pestañas",     -- Spanish
-    "développer les onglets", "réduire les onglets", -- French
-    "mostrar guias", "ocultar guias",           -- Portuguese (Brazil)
-    "развернуть вкладки", "свернуть вкладки",   -- Russian
+    collapsed = {
+        "expand tabs",                         -- English
+        "展開分頁",                              -- Traditional Chinese
+        "展开标签页",                            -- Simplified Chinese
+        "タブを開く",                            -- Japanese
+        "탭 펼치기",                             -- Korean
+        "tabs maximieren",                     -- German
+        "mostrar pestañas",                    -- Spanish
+        "développer les onglets",              -- French
+        "mostrar guias",                      -- Portuguese (Brazil)
+        "развернуть вкладки",                  -- Russian
+    },
+    expanded = {
+        "collapse tabs",                       -- English
+        "收合分頁",                              -- Traditional Chinese
+        "收起标签页",                            -- Simplified Chinese
+        "タブを閉じる",                          -- Japanese
+        "탭 접기",                               -- Korean
+        "tabs minimieren",                     -- German
+        "ocultar pestañas",                    -- Spanish
+        "réduire les onglets",                 -- French
+        "ocultar guias",                      -- Portuguese (Brazil)
+        "свернуть вкладки",                    -- Russian
+    },
 }
 
 local function matchesSidebarLabel(value, label)
@@ -80,15 +94,22 @@ local toggleSidebar, setGracePeriod, findSidebarButton
 -- ----------------------------------------------------------
 findSidebarButton = function(axElement, depth)
     depth = depth or 0
-    if not axElement or depth > 25 then return nil end
+    if not axElement or depth > 15 then return nil, nil end
 
     local role = axElement:attributeValue("AXRole")
+    -- Skip webpage and scrolling subtrees to avoid slow scans and page buttons.
+    if role == "AXWebArea" or role == "AXScrollArea" then
+        return nil, nil
+    end
+
     if role == "AXButton" then
         local title = string.lower(tostring(axElement:attributeValue("AXTitle") or ""))
         local desc  = string.lower(tostring(axElement:attributeValue("AXDescription") or ""))
-        for _, label in ipairs(SIDEBAR_LABELS) do
-            if matchesSidebarLabel(title, label) or matchesSidebarLabel(desc, label) then
-                return axElement
+        for state, labels in pairs(SIDEBAR_LABELS) do
+            for _, label in ipairs(labels) do
+                if matchesSidebarLabel(title, label) or matchesSidebarLabel(desc, label) then
+                    return axElement, state
+                end
             end
         end
     end
@@ -96,43 +117,59 @@ findSidebarButton = function(axElement, depth)
     local children = axElement:attributeValue("AXChildren")
     if children then
         for _, child in ipairs(children) do
-            local result = findSidebarButton(child, depth + 1)
-            if result then return result end
+            local result, state = findSidebarButton(child, depth + 1)
+            if result then return result, state end
         end
     end
-    return nil
+    return nil, nil
 end
 
 -- ----------------------------------------------------------
 -- Core: Toggle sidebar via AX API
 -- ----------------------------------------------------------
-toggleSidebar = function()
+toggleSidebar = function(mode)
     totalEventCount = totalEventCount + 1
+    mode = mode or "toggle"
 
     local frontApp = app.frontmostApplication()
     if not frontApp or frontApp:name() ~= APP_NAME or _G.inSwitchingGracePeriod then
-        return
+        return false
     end
 
-    local axApp = hs.axuielement.applicationElement(frontApp)
-    local windows = axApp:attributeValue("AXWindows")
-    if not windows or #windows == 0 then
-        log("No Chrome windows found")
-        return
+    local button, state = nil, nil
+    local focusedWin = frontApp:focusedWindow()
+    if focusedWin then
+        button, state = findSidebarButton(hs.axuielement.windowElement(focusedWin))
+    end
+    if not button then
+        local axApp = hs.axuielement.applicationElement(frontApp)
+        local windows = axApp:attributeValue("AXWindows")
+        if not windows or #windows == 0 then
+            log("No Chrome windows found")
+            return false
+        end
+        for _, win in ipairs(windows) do
+            button, state = findSidebarButton(win)
+            if button then break end
+        end
     end
 
-    local button = nil
-    for _, win in ipairs(windows) do
-        button = findSidebarButton(win)
-        if button then break end
-    end
-
-    if button then
-        button:performAction("AXPress")
-        log("Sidebar toggled via AX API")
-    else
+    if not button then
         log("Sidebar button not found in AX tree")
+        return false
     end
+
+    if mode == "expand" and state ~= "collapsed" then
+        log("Sidebar already expanded; skipping hover expand (keeps manual Cmd+S pin)")
+        return false
+    elseif mode == "collapse" and state ~= "expanded" then
+        log("Sidebar already collapsed; skipping hover collapse")
+        return false
+    end
+
+    button:performAction("AXPress")
+    log("Sidebar " .. mode .. " via AX API (was " .. tostring(state) .. ")")
+    return true
 end
 
 -- ----------------------------------------------------------
